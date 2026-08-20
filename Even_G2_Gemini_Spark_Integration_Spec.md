@@ -1,7 +1,7 @@
-# **Even Realities G2 × Gemini Spark 連携ブリッジ 実装仕様書 (完全無料・GAS版)**
+# **Even Realities G2 × Gemini Spark 連携ブリッジ 実装仕様書**
 
-本書は、スマートグラス「Even Realities G2」から「Gemini Spark」を呼び出して自律タスクを実行させ、その結果をグラスのHUDディスプレイへ非同期に通知・表示させる連携システムの実装仕様書です。  
-外部サーバーの契約や追加コスト（0円）、外部メール送信APIキー等を一切使わず、Googleアカウントのみ（Google Apps Script）で完結する設計となっています。  
+本書は、スマートグラス「Even Realities G2」から受け取った指示を、Vercel上のNext.js APIとGoogle Apps Scriptを経由してGmailへ送信し、Gemini Spark側で後続処理する連携システムの現行仕様書です。  
+現在の構成では、GASを直接Even RealitiesのAgent URLに登録せず、Vercelを公開HTTP中継として利用します。  
 VS Codeの GitHub Copilot Chat 等にプロンプトとして渡して開発・カスタマイズを行うことも可能です。  
 \---
 
@@ -10,157 +10,127 @@ VS Codeの GitHub Copilot Chat 等にプロンプトとして渡して開発・�
 ### **1.1 背景と目的**
 
 \- 課題: Even Realities G2 から Google Workspace の操作や長時間の自律エージェント処理を直接呼び出す公式APIが存在しない。また、外部サーバー費用や追加コストをかけずに構築したい。  
-\- 目的: G2の音声入力を契機に Google Apps Script (GAS) の Web App で受け取り、Gemini Spark をトリガー。バックグラウンドで調査やWorkspace操作を自律実行させ、完了時にHUDへ結果要約をPush通知する完全無料のエンドツーエンドブリッジを構築する。
+\- 目的: G2の音声入力をVercelの公開APIで受け取り、GASへ中継してSpark実行用メールを送信する。Gemini Spark側で調査やWorkspace操作を実行し、完了通知をメールまたはTasks経由で受け取る。
 
 ### **1.2 全体アーキテクチャ**
 
 \`\`\`text  
-\[Even G2 (音声入力)\]  
-       │ (BLE)  
-\[Even Hub アプリ (Add Agent)\]  
-       │ (HTTP POST: /chat/completions 形式)  
-\[Google Apps Script (Web App)\] ────► (1) 【即時応答: 200 OK】 ────► Even G2 HUD「受付完了: 〇〇を開始」  
-       │  
-       │ (2) 【Google内部で即時送信 (無料・APIキー不要)】  
-       ▼  
-\[Gmail 受信: \[Spark-Task\] ...\]  
-       │ (メール受信イベント検知)  
+\[Even Realities G2 / Even Realities アプリ\]  
+  │ 音声入力  
+  ▼  
+\[Vercel: Next.js /api/bridge\]  
+  │ HTTP POST / OpenAI互換JSON  
+  │ GASへのサーバー間fetch（リダイレクト処理）  
+  ▼  
+\[Google Apps Script Web App: doPost(e)\] ────► Gmail送信  
+  │  
+  └──────────────► VercelがEven向けJSONを返却 ────► Even Realities / G2 HUD  
+  │  
+  ▼  
+\[Gmail: \[Spark-Task\] ...\]  
+  │ Gemini Spark側のメール監視設定  
+  ▼  
 \[Gemini Spark (自律実行)\]  
   ├─ Web検索 / ニュース収集 / データ分析  
   ├─ 成果物の保存 (Google Docs / Sheets / Drive)  
   └─ HUD用要約 (30〜50文字) を Google Tasks / 通知メールへ出力  
        │  
-\[OS Push通知 (スマホ)\]  
-       │ (BLE通知転送)  
-\[Even G2 HUD\] (作業完了要約がポップアップ)  
+\[完了通知メール / Google Tasks\]  
+  │ Gemini Spark側の出力設定に依存  
+\[Even Realitiesの通知 / G2 HUD\]  
 \`\`\`  
 \---
+
+### **1.3 現在の実装・確認済み状態**
+
+- GitHubリポジトリ: `https://github.com/demian667tail/even-g2-spark-bridge`
+- Vercel公開URL: `https://even-g2-spark-bridge.vercel.app`
+- Even Realitiesへ登録するAPI URL: `https://even-g2-spark-bridge.vercel.app/api/bridge`
+- GASプロジェクト: `eveng2`（claspでCode.gsを同期）
+- Gmail送信: `[Spark-Task]` 件名のメール送信まで確認済み
+- Vercel APIのヘルスチェック: `{"ok":true,"service":"even-g2-spark-bridge"}` を確認済み
+- 現在の認証: Vercelの `authRequired:false`、GASの `AUTH_TOKEN` は空欄
+- Gemini Sparkのメール監視・自律実行・完了通知は外部サービス側の設定範囲
 
 ## **2\. コンポーネント設計と特徴**
 
 ### **2.1 コストと要件**
 
-\- 実行環境: Google Apps Script (Web Apps) \- 完全無料（0円）  
-\- メール送信: \`GmailApp.sendEmail()\` を利用（SendGridやResend等の外部APIキー・クレカ登録一切不要）  
-\- 認証・セキュリティ: URLクエリパラメータまたは簡易トークンによる簡易保護  
-\- レスポンス時間: GAS処理は約1〜2秒で即座にG2へ200 OKを返却（G2のタイムアウト25秒を余裕でクリア）  
+\- 公開HTTP: Vercel HobbyプランでNext.js APIを公開  
+\- 中継API: `src/app/api/bridge/route.ts` がEven向けPOSTを受け、GASへ転送  
+\- GAS実行環境: Google Apps Script Web App  
+\- メール送信: `GmailApp.sendEmail()` を利用（外部メールAPIキー不要）  
+\- 認証: 現在は通信確認のためVercel/GASとも無効  
+\- ソース管理: GitHub `main` ブランチからVercelへデプロイ  
 \---
 
-## **3\. Google Apps Script 実装コード (\`Code.gs\`)**
+## **3\. 実装ファイルと役割**
 
-以下をそのまま Google Apps Script のエディタに貼り付けて使用できます。
+実装コードは設計書へ重複掲載せず、リポジトリ内のファイルを正とします。
 
-```javascript
-/**
- * Even Realities G2 × Gemini Spark 連携ブリッジ (GAS版)
- */
+```text
+src/app/api/bridge/route.ts
+  Even RealitiesからPOSTを受け取る。
+  GAS_WEB_APP_URLが設定されている場合、GASへサーバー間POSTする。
+  GASのレスポンスをEven向けのJSONとして返す。
 
-// セキュリティ用トークン（Even HubのURLパラメータやHeader等で照合する場合に使用。任意）
-const AUTH_TOKEN = "your-secret-token"; 
+even-g2-spark-bridge/Code.gs
+  doPost(e)でJSONを解析し、ウェイクワードを除去する。
+  GmailApp.sendEmail()で自分宛てに[Spark-Task]メールを送る。
+  doGet()で稼働確認と最後の処理状態を返す。
 
-function doPost(e) {
-  try {
-    if (!e || !e.postData || !e.postData.contents) {
-      return createChatResponse("リクエストデータが空です。");
-    }
+even-g2-spark-bridge/appsscript.json
+  GASのV8実行環境とGmail送信・ユーザー情報の権限を定義する。
 
-    const data = JSON.parse(e.postData.contents);
-    const messages = data.messages || [];
-    const userMessage = messages.length > 0 ? messages[messages.length - 1].content : "";
+even-g2-spark-bridge/.clasp.json
+  eveng2 GASプロジェクトのscriptIdを指定する。
+```
 
-    // 1. ウェイクワード（Hey Even 等）の除去とテキスト正規化
-    const cleanPrompt = userMessage.replace(/^(hey\s+even|even|エージェント)[,\s、]*/i, '').trim();
+### **3.1 API契約**
 
-    if (!cleanPrompt) {
-      return createChatResponse("指示内容が聞き取れませんでした。もう一度お話しください。");
-    }
+```text
+POST /api/bridge または GAS /exec
+Request: {"messages":[{"role":"user","content":"Hey Even, ..."}]}
+Response: OpenAI互換 chat.completion JSON
+副作用: [Spark-Task] 件名で自分宛てにGmail送信
+GET /api/bridge
+Response: 稼働状態JSON
+GET GAS /exec
+Response: 稼働状態とLAST_BRIDGE_STATUS
+```
 
-    // 2. Gemini Spark 宛てトリガーメールの送信 (Google内部実行 / 0円)
-    const recipientEmail = Session.getActiveUser().getEmail();
-    const emailSubject = "[Spark-Task] " + cleanPrompt.slice(0, 30);
-    const emailBody = [
-      "以下のタスク要求を自律実行してください。\n",
-      "【ユーザーからの音声指示】",
-      cleanPrompt,
-      "\n【実行および出力要件】",
-      "1. 指示に基づき、Web検索、リサーチ、Google Workspace操作（カレンダー登録、Docs作成等）を実行してください。",
-      "2. 詳細なレポートや調査データは、Google Docs に新規作成して保存してください。",
-      "3. 作業完了後、Even G2 の HUD ディスプレイ通知用に「35文字以内の結論要約」を作成し、Google Tasks にタスク登録（即時リマインダー）するか、件名に要約を入れてメール送信してください。"
-    ].join("\n");
+### **3.2 レスポンス形式**
 
-    GmailApp.sendEmail(recipientEmail, emailSubject, emailBody);
-
-    // 3. Even G2 HUD への即時応答（OpenAI互換フォーマット）
-    const shortSummary = cleanPrompt.length > 16 ? cleanPrompt.slice(0, 16) + "…" : cleanPrompt;
-    const ackText = "受付完了: 「" + shortSummary + "」を開始しました。完了時に通知します。";
-
-    return createChatResponse(ackText);
-
-  } catch (err) {
-    return createChatResponse("エラーが発生しました: " + (err.message || err.toString()));
-  }
-}
-
-/**
- * OpenAI / Even Hub 互換の JSON レスポンスを生成
- */
-function createChatResponse(content) {
-  const responsePayload = {
-    id: "chatcmpl-" + new Date().getTime(),
-    object: "chat.completion",
-    created: Math.floor(Date.now() / 1000),
-    model: "gas-spark-bridge",
-    choices: [
-      {
-        index: 0,
-        message: {
-          role: "assistant",
-          content: content
-        },
-        finish_reason: "stop"
-      }
-    ]
-  };
-
-  return ContentService.createTextOutput(JSON.stringify(responsePayload))
-    .setMimeType(ContentService.MimeType.JSON);
-}
-
-function doGet(e) {
-  return ContentService.createTextOutput("Even G2 Spark Bridge is running.");
+```json
+{
+  "object": "chat.completion",
+  "model": "gas-spark-bridge",
+  "content": "受付完了...",
+  "choices": [{
+    "message": {"role": "assistant", "content": "受付完了..."}
+  }]
 }
 ```
 
 \---
 
-## **4\. デプロイ手順（完全無料・数分で完了）**
+## **4\. デプロイ手順**
 
-1\. GASプロジェクトの作成:  
-   \* ブラウザで script.google.com を開くか、Googleドライブで「新規」➔「その他」➔「Google Apps Script」を選択。  
-   \* プロジェクト名を \`Even-G2-Spark-Bridge\` などに変更。  
-2\. コードの貼り付け:  
-   \* 上記の \`Code.gs\` の内容をエディタに貼り付けて保存（Ctrl+S）。  
-3\. ウェブアプリとしてデプロイ:  
-   \* 画面右上の「デプロイ」➔「新しいデプロイ」をクリック。  
-   \* 左上の歯車アイコンをクリックし、「ウェブアプリ」を選択。  
-   \* 説明: \`v1\`  
-   \* 次のユーザーとして実行: \`自分 (demian667@gmail.com)\`  
-   \* アクセスできるユーザー: \`全員\`（※Even HubからのWebhookを受け取るため必須）  
-   \* 「デプロイ」をクリックし、初回のみGoogleアカウントの権限承認（アクセスを許可）を行う。  
-4\. URLの取得:  
-   \* 表示された「ウェブアプリ URL」（\`https://script.google.com/macros/s/.../exec\`）をコピー。  
+1\. GASプロジェクト `eveng2` に `even-g2-spark-bridge/Code.gs` と `appsscript.json` を同期する。  
+2\. GAS Web Appを「自分として実行」「全員がアクセス可能」で公開する。  
+3\. `/exec` URLをVercelの環境変数 `GAS_WEB_APP_URL` に設定する。  
+4\. GitHubの `main` ブランチからVercelへデプロイする。  
+5\. VercelのEnvironment Variablesに `GAS_WEB_APP_URL` を登録し、変更後はRedeployする。  
+6\. 公開された `https://even-g2-spark-bridge.vercel.app/api/bridge` をEven RealitiesのAgent URLに登録する。  
 \---
 
-## **5\. Even Hub アプリ側の設定手順**
+## **5\. Even Realities アプリ側の設定手順**
 
-1\. スマホの Even Hub アプリ を開く。  
-2\. \`Settings\` ➔ \`Even AI\` ➔ \`Add Agent\` を選択。  
-3\. 以下を設定して保存：  
-   \* Name: \`Gemini Spark\`  
-   \* URL: コピーした GAS の ウェブアプリ URL  
-   \* Token: 任意の文字列（または空欄）  
-4\. スマホ通知設定:  
-   \* Even Hubアプリの通知設定で、「Google Tasks」および「Gmail」の通知を許可（ON）にする。  
+1\. Even RealitiesアプリのAgent設定を開く。  
+2\. Name: `Gemini Spark`  
+3\. URL: `https://even-g2-spark-bridge.vercel.app/api/bridge`  
+4\. Token欄が必須の場合は、Vercel側の `EVEN_G2_AUTH_TOKEN` と同じ値を入力する。現在は `authRequired:false` で通信確認済み。  
+5\. GASのURLを直接登録せず、VercelのAPI URLを登録する。  
 \---
 
 ## **6\. Gemini Spark 側のトリガー（スケジュール）設定**
@@ -184,12 +154,12 @@ function doGet(e) {
 VS Code の Copilot Chat でコードを拡張・テストしたい場合は、以下を貼り付けて指示できます：
 
 ```
-Google Apps Script (GAS) を用いて、Even Realities G2 スマートグラスと Gemini Spark を中継する Webhook ブリッジを作成・テストしたいです。
+Vercel上のNext.js APIとGoogle Apps Script (GAS) を用いて、Even Realities G2 スマートグラスと Gemini Spark を中継するWebhookブリッジを作成・テストしたいです。
 
 以下の要件を満たす Code.gs を生成・確認してください：
-1. Even Hub の「Add Agent」から送られる OpenAI 互換の JSON（`messages` 配列）を `doPost(e)` で受け取る。
-2. ウェイクワード（Hey Even 等）を除去し、`GmailApp.sendEmail()` で自分宛てに `[Spark-Task]` プレフィックス付きのメールを送信する。
-3. G2のHUDに収まるよう、30文字前後の「受付完了」メッセージを含む OpenAI 互換 JSON（`choices[0].message.content`）を即時返却する。
-4. 単体テストやローカルシミュレーション用のテスト関数（モックの event オブジェクトを渡すテスト関数）も含めてください。
+1. Even Realities Agentから送られるOpenAI互換JSON（`messages`配列）をVercelの`/api/bridge`で受け取る。
+2. VercelからGAS Web Appへサーバー間POSTし、GASの`doPost(e)`で指示を処理する。
+3. ウェイクワードを除去し、`GmailApp.sendEmail()`で自分宛てに`[Spark-Task]`メールを送信する。
+4. G2のHUDに収まる受付完了メッセージをOpenAI互換JSONで返す。
 ```
 
